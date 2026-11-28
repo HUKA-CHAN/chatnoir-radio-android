@@ -65,6 +65,8 @@ dependencies {
 }
 
 // sherpa-onnx の AAR が無ければ公式リリースから取得する（CIでも同じ経路を通る）
+// 一時ファイルに落としてから検証（サイズとZIPヘッダ）し、最大3回まで再試行する。
+// 途中まで書けたファイルを本物と間違えないための対策。
 val sherpaAarFile = file("libs/sherpa-onnx-2.0.3.aar")
 val downloadSherpaAar by tasks.registering {
     outputs.file(sherpaAarFile)
@@ -74,9 +76,26 @@ val downloadSherpaAar by tasks.registering {
         val url = URL(
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar"
         )
-        url.openStream().use { input ->
-            sherpaAarFile.outputStream().use { output -> input.copyTo(output) }
+        val tmpFile = file("libs/sherpa-onnx-2.0.3.aar.part")
+        var lastError: Exception? = null
+        repeat(3) {
+            try {
+                url.openStream().use { input ->
+                    tmpFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                val header = tmpFile.inputStream().use { it.readNBytes(2) }
+                check(tmpFile.length() > 50_000_000L && header.contentEquals(byteArrayOf('P'.code.toByte(), 'K'.code.toByte()))) {
+                    "ダウンロードしたAARが不正です（${tmpFile.length()}バイト）"
+                }
+                tmpFile.renameTo(sherpaAarFile)
+                lastError = null
+                return@doLast
+            } catch (e: Exception) {
+                lastError = e
+                tmpFile.delete()
+            }
         }
+        throw GradleException("sherpa-onnx AARのダウンロードに失敗しました", lastError)
     }
 }
 tasks.named("preBuild") { dependsOn(downloadSherpaAar) }
