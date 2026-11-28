@@ -7,12 +7,10 @@ import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
@@ -21,7 +19,8 @@ import kotlin.coroutines.resume
 
 /**
  * TTSでセグメントを音声ファイルに合成しながら、できた先頭から順に再生する。
- * 合成済みファイルはキャッシュに残し、同じ文は次回起動時に再利用する。
+ * セグメントは begin() のあと enqueue() で随時追加でき、台本生成と再生を並行させる。
+ * 合成済みファイルはキャッシュに残し、同じ文は次回も再利用する。
  */
 class RadioEngine(
     context: Context,
@@ -36,6 +35,14 @@ class RadioEngine(
 
     private var scope: CoroutineScope? = null
     private var mediaPlayer: MediaPlayer? = null
+
+    // 逐次追加される台本キュー
+    private val queueLock = Any()
+    private val queue = mutableListOf<Segment>()
+    private val queueFiles = mutableListOf<File>()
+    private val available = MutableStateFlow(0)
+    private val productionFinished = MutableStateFlow(false)
+    private val readyCount = MutableStateFlow(0)
 
     @Volatile
     var isPlaying: Boolean = false
@@ -90,54 +97,100 @@ class RadioEngine(
         }
     }
 
-    fun start(segments: List<Segment>) {
+    /** 番組を開始する。セグメントは enqueue() で順次追加する。 */
+    fun begin() {
         val engine = tts
         if (engine == null || !ttsReady) {
             onStatus("音声合成の準備ができていません")
             return
         }
         stopInternal()
-        val segDir = File(appContext.cacheDir, "segments").apply { mkdirs() }
-        val files = segments.mapIndexed { index, seg ->
-            val hash = (seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
-            File(segDir, "seg_${index}_$hash.wav")
+        synchronized(queueLock) {
+            queue.clear()
+            queueFiles.clear()
         }
-        // 今回の台本で使わない古いセグメントは掃除する
-        val keep = files.map { it.name }.toSet()
-        segDir.listFiles()?.forEach { f ->
-            if (f.name.startsWith("seg_") && f.name !in keep) f.delete()
-        }
+        available.value = 0
+        readyCount.value = 0
+        productionFinished.value = false
 
         val job = SupervisorJob()
         val newScope = CoroutineScope(job + Dispatchers.Default)
         scope = newScope
         isPlaying = true
-        val readyCount = MutableStateFlow(0)
 
-        // 合成ループ: 先頭から順に音声ファイルを作る
+        // 合成ループ: キューに届いたセグメントから順に音声ファイルを作る
         newScope.launch {
-            for ((index, seg) in segments.withIndex()) {
-                val file = files[index]
+            var index = 0
+            while (true) {
+                while (available.value <= index && !productionFinished.value) {
+                    delay(100)
+                }
+                if (index >= available.value) break
+                val seg = segmentAt(index) ?: break
+                val file = fileAt(index) ?: break
                 if (!(file.exists() && file.length() > 1024)) {
                     synthesize(engine, seg, file, "seg$index")
                 }
                 readyCount.value = index + 1
+                index++
             }
         }
 
-        // 再生ループ: できたセグメントから順に再生する
+        // 再生ループ: 合成できたセグメントから順に再生する
         newScope.launch {
-            for ((index, seg) in segments.withIndex()) {
-                readyCount.first { it > index }
-                val file = files[index]
-                if (!file.exists()) continue
-                onPlaySegment(index, seg, segments.size)
+            var index = 0
+            while (true) {
+                while (readyCount.value <= index && !(productionFinished.value && index >= available.value)) {
+                    delay(100)
+                }
+                if (index >= available.value) break
+                val seg = segmentAt(index) ?: break
+                val file = fileAt(index) ?: break
+                if (!file.exists()) {
+                    index++
+                    continue
+                }
+                onPlaySegment(index, seg, available.value)
                 playFile(file)
+                index++
             }
             isPlaying = false
             onStatus("再生が終わりました")
         }
     }
+
+    /** 台本セグメントを追加する。begin() のあと、生成できた順に呼ぶ。 */
+    fun enqueue(newSegments: List<Segment>) {
+        if (newSegments.isEmpty()) return
+        val segDir = File(appContext.cacheDir, "segments").apply { mkdirs() }
+        synchronized(queueLock) {
+            for (seg in newSegments) {
+                val index = queue.size
+                val hash = (seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
+                queue += seg
+                queueFiles += File(segDir, "seg_${index}_$hash.wav")
+            }
+            available.value = queue.size
+        }
+    }
+
+    /** これ以上セグメントが来ないことを知らせる。 */
+    fun finish() {
+        productionFinished.value = true
+    }
+
+    /** 一括で台本を渡して再生する（従来方式の互換用）。 */
+    fun start(segments: List<Segment>) {
+        begin()
+        enqueue(segments)
+        finish()
+    }
+
+    private fun segmentAt(index: Int): Segment? =
+        synchronized(queueLock) { queue.getOrNull(index) }
+
+    private fun fileAt(index: Int): File? =
+        synchronized(queueLock) { queueFiles.getOrNull(index) }
 
     private suspend fun synthesize(engine: TextToSpeech, seg: Segment, file: File, utteranceId: String) {
         // 話者ごとに声を切り替える（声が1つしかない場合はピッチで演じ分ける）
@@ -217,7 +270,6 @@ class RadioEngine(
         }
         mediaPlayer = null
         synchronized(pendingUtterances) { pendingUtterances.clear() }
-        // 合成待ちで止まらないよう少し待つ用途ではないため、遅延は置かない
     }
 
     fun shutdown() {

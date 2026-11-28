@@ -12,7 +12,8 @@ data class NewsItem(
     val theme: String,
     val title: String,
     val summary: String,
-    val source: String
+    val source: String,
+    val link: String
 )
 
 /**
@@ -83,6 +84,7 @@ object NewsFetcher {
         var title = ""
         var description = ""
         var source = ""
+        var link = ""
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.START_TAG -> {
@@ -92,10 +94,12 @@ object NewsFetcher {
                             title = ""
                             description = ""
                             source = ""
+                            link = ""
                         }
                         "title" -> if (inItem) title = parser.nextText() ?: ""
                         "description" -> if (inItem) description = parser.nextText() ?: ""
                         "source" -> if (inItem) source = parser.nextText() ?: ""
+                        "link" -> if (inItem) link = parser.nextText() ?: ""
                     }
                 }
                 XmlPullParser.END_TAG -> {
@@ -108,7 +112,8 @@ object NewsFetcher {
                                     theme = theme,
                                     title = headline,
                                     summary = cleanSummary(description, headline),
-                                    source = outlet
+                                    source = outlet,
+                                    link = link.trim()
                                 )
                             )
                         }

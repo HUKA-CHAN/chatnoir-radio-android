@@ -7,6 +7,8 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -18,7 +20,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleButton: Button
 
     private var engine: RadioEngine? = null
+    private var llm: LlmSummarizer? = null
+    private var programJob: Job? = null
     private var programRunning = false
+
+    companion object {
+        /** LLMで台本を作る記事数の上限（生成時間とのバランス）。残りはテンプレートで紹介する。 */
+        private const val MAX_LLM_ITEMS = 8
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,16 +47,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        llm = LlmSummarizer(this)
+
         statusText.text = "音声合成を準備しています…"
         val radio = RadioEngine(
             context = this,
             onStatus = { msg ->
                 runOnUiThread { statusText.text = msg }
             },
-            onPlaySegment = { index, seg, total ->
+            onPlaySegment = { index, seg, _ ->
                 runOnUiThread {
                     val who = if (seg.speaker == ScriptBuilder.HOST_F) "アカリ" else "ダイチ"
-                    nowPlayingText.text = "▶ ${index + 1}/$total [$who] ${seg.text}"
+                    nowPlayingText.text = "▶ ${index + 1} [$who] ${seg.text}"
                     appendLog("[$who] ${seg.text}")
                 }
             }
@@ -67,24 +78,87 @@ class MainActivity : AppCompatActivity() {
 
     private fun startProgram() {
         val radio = engine ?: return
+        val summarizer = llm ?: return
         if (programRunning) return
         programRunning = true
         toggleButton.text = "停止する"
         logText.text = ""
         nowPlayingText.text = ""
-        statusText.text = "ニュースを取得しています…"
-        lifecycleScope.launch {
-            val items = withContext(Dispatchers.IO) { NewsFetcher.fetchAll() }
-            val segments = ScriptBuilder.build(items)
-            appendLog("ニュース ${items.size} 件から ${segments.size} セグメントの台本を作成")
-            statusText.text = "再生中（音声を合成しながら再生します）"
-            radio.start(segments)
+
+        programJob = lifecycleScope.launch {
+            // 初回だけAIモデル（約977MB）をダウンロードする
+            var modelReady = summarizer.isModelReady()
+            if (!modelReady) {
+                statusText.text = "AIモデルをダウンロードしています（初回のみ・約1GB）…"
+                modelReady = summarizer.downloadModel { percent ->
+                    statusText.text = "AIモデルをダウンロードしています（初回のみ・約1GB）… $percent%"
+                }
+                if (!modelReady) {
+                    appendLog("AIモデルのダウンロードに失敗したため、見出し紹介モードで放送します")
+                }
+            }
+
+            // オープニングは先に流し、裏でニュース取得とLLM初期化を進める
+            radio.begin()
+            radio.enqueue(ScriptBuilder.opening())
+            statusText.text = "ニュースを取得しています…"
+
+            val itemsDeferred = async(Dispatchers.IO) { NewsFetcher.fetchAll() }
+            val llmDeferred = async {
+                if (modelReady) {
+                    statusText.text = "AIを準備しています…"
+                    summarizer.initialize()
+                } else {
+                    false
+                }
+            }
+            val items = itemsDeferred.await()
+            val llmReady = llmDeferred.await()
+            appendLog("ニュース ${items.size} 件を取得（AI要約: ${if (llmReady) "有効" else "無効"}）")
+
+            if (items.isEmpty()) {
+                radio.enqueue(ScriptBuilder.emptyNotice())
+                radio.finish()
+                return@launch
+            }
+
+            statusText.text = "再生中"
+            var currentTheme: String? = null
+            var reactionIndex = 0
+            var llmCount = 0
+            for (item in items) {
+                if (item.theme != currentTheme) {
+                    currentTheme = item.theme
+                    radio.enqueue(listOf(ScriptBuilder.themeIntro(item.theme)))
+                }
+                var segments: List<Segment>? = null
+                if (llmReady && llmCount < MAX_LLM_ITEMS) {
+                    statusText.text = "再生中（記事を要約しています ${llmCount + 1} 本目…）"
+                    val body = withContext(Dispatchers.IO) {
+                        ArticleFetcher.fetchBodyText(item.link)
+                    }
+                    if (body != null) {
+                        segments = summarizer.generateDialogue(item, body)
+                        if (segments != null) {
+                            llmCount++
+                            appendLog("AI台本: 『${item.title}』")
+                        }
+                    }
+                    statusText.text = "再生中"
+                }
+                radio.enqueue(segments ?: ScriptBuilder.forItem(item, reactionIndex))
+                reactionIndex++
+            }
+            radio.enqueue(ScriptBuilder.closing())
+            radio.finish()
         }
     }
 
     private fun stopProgram() {
         programRunning = false
         toggleButton.text = "再生する"
+        programJob?.cancel()
+        programJob = null
         engine?.stop()
     }
 
@@ -93,6 +167,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        programJob?.cancel()
+        llm?.close()
+        llm = null
         engine?.shutdown()
         engine = null
         super.onDestroy()

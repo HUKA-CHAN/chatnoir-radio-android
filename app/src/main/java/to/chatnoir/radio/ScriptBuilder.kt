@@ -4,8 +4,9 @@ package to.chatnoir.radio
 data class Segment(val speaker: Int, val text: String)
 
 /**
- * ニュース一覧を、2人の掛け合い形式のラジオ台本に組み立てる。
- * ローカルLLMは使わず、テンプレート＋記事要約で構成する。
+ * ラジオ台本のテンプレート部品。
+ * 記事の紹介は原則ローカルLLM（LlmSummarizer）が本文から生成し、
+ * 取れない場合のフォールバックとして forItem を使う。
  */
 object ScriptBuilder {
 
@@ -21,37 +22,54 @@ object ScriptBuilder {
         "これは押さえておきたいところです。"
     )
 
-    fun build(items: List<NewsItem>): List<Segment> {
+    fun opening(): List<Segment> = listOf(
+        Segment(HOST_M, "こんにちは。AIお好みパーソナルラジオの時間です。パーソナリティのダイチです。"),
+        Segment(HOST_F, "アカリです。今日も、気になるテーマの新着ニュースを拾ってお届けします。")
+    )
+
+    fun closing(): List<Segment> = listOf(
+        Segment(HOST_M, "今日のニュースは以上です。"),
+        Segment(HOST_F, "以上、AIお好みパーソナルラジオでした。また次回お会いしましょう。")
+    )
+
+    fun themeIntro(theme: String): Segment =
+        Segment(HOST_F, "続いては、${theme}のニュースです。")
+
+    fun emptyNotice(): List<Segment> = listOf(
+        Segment(HOST_M, "すみません、今回は新しいニュースを取得できませんでした。通信環境を確認して、もう一度お試しください。"),
+        Segment(HOST_F, "以上、AIお好みパーソナルラジオでした。")
+    )
+
+    /** テンプレートによる記事紹介（LLMが使えないときのフォールバック）。 */
+    fun forItem(item: NewsItem, reactionIndex: Int): List<Segment> {
         val segments = mutableListOf<Segment>()
-        segments += Segment(HOST_M, "こんにちは。AIお好みパーソナルラジオの時間です。パーソナリティのダイチです。")
-        segments += Segment(HOST_F, "アカリです。今日も、気になるテーマの新着ニュースを拾ってお届けします。")
-
-        if (items.isEmpty()) {
-            segments += Segment(HOST_M, "すみません、今回は新しいニュースを取得できませんでした。通信環境を確認して、もう一度お試しください。")
-            segments += Segment(HOST_F, "以上、AIお好みパーソナルラジオでした。")
-            return segments
+        segments += Segment(HOST_M, "『${item.title}』。")
+        if (item.summary.isNotEmpty()) {
+            segments += Segment(HOST_F, item.summary)
         }
+        if (item.source.isNotEmpty()) {
+            segments += Segment(HOST_M, "${item.source}が報じています。")
+        }
+        segments += Segment(HOST_F, reactions[reactionIndex % reactions.size])
+        return segments
+    }
 
+    /** 全記事をテンプレートだけで組み立てる（従来方式）。 */
+    fun build(items: List<NewsItem>): List<Segment> {
+        if (items.isEmpty()) return emptyNotice()
+        val segments = mutableListOf<Segment>()
+        segments += opening()
         var reactionIndex = 0
         var currentTheme: String? = null
         for (item in items) {
             if (item.theme != currentTheme) {
                 currentTheme = item.theme
-                segments += Segment(HOST_F, "続いては、${item.theme}のニュースです。")
+                segments += themeIntro(item.theme)
             }
-            segments += Segment(HOST_M, "『${item.title}』。")
-            if (item.summary.isNotEmpty()) {
-                segments += Segment(HOST_F, item.summary)
-            }
-            if (item.source.isNotEmpty()) {
-                segments += Segment(HOST_M, "${item.source}が報じています。")
-            }
-            segments += Segment(HOST_F, reactions[reactionIndex % reactions.size])
+            segments += forItem(item, reactionIndex)
             reactionIndex++
         }
-
-        segments += Segment(HOST_M, "今日のニュースは以上です。")
-        segments += Segment(HOST_F, "以上、AIお好みパーソナルラジオでした。また次回お会いしましょう。")
+        segments += closing()
         return segments
     }
 }
