@@ -15,7 +15,20 @@ android {
         versionName = "1.0"
     }
 
+    signingConfigs {
+        create("fixedDebug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            // CIでもローカルでも同じ固定デバッグ鍵で署名し、上書きインストール可能にする
+            signingConfig = signingConfigs.getByName("fixedDebug")
+        }
         release {
             isMinifyEnabled = false
         }
