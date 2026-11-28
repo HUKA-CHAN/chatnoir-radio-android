@@ -26,6 +26,11 @@ class LlmSummarizer(context: Context) {
 private val appContext = context.applicationContext
 private var engine: Engine? = null
 
+/** 直近の失敗理由（画面ログで原因を追えるようにするための診断情報）。 */
+@Volatile
+var lastError: String? = null
+private set
+
 companion object {
 private const val MODEL_URL =
 "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"
@@ -36,6 +41,14 @@ private const val MAX_DIALOGUE_LINES = 8
 private val SYSTEM_INSTRUCTION = """
 あなたはラジオ番組の台本作家です。ニュース記事を、パーソナリティ2人の掛け合いで紹介する短い台本を書きます。
 ダイチは落ち着いた男性、アカリは明るい女性です。聞き手が記事を読まなくても内容が分かるようにしてください。
+
+台本の例:
+ダイチ：今日の最初のニュースです。市内の図書館が、夜間開館を始めるそうです。
+アカリ：夜9時まで開くんですか？仕事帰りにも寄れますね。
+ダイチ：そうなんです。蔵書も5万冊増えて、学習スペースが2倍になったそうです。
+アカリ：それは嬉しいですね。学生さんも助かります。
+ダイチ：試験期間中はさらに延長も検討しているそうですよ。
+アカリ：図書館が身近になると、街の雰囲気も変わりそうですね。
 """.trimIndent()
 }
 
@@ -110,6 +123,7 @@ created.initialize()
 engine = created
 true
 } catch (e: Exception) {
+lastError = "初期化失敗: ${e.javaClass.simpleName}: ${e.message}"
 false
 }
 }
@@ -128,7 +142,7 @@ conversation = eng.createConversation(
 ConversationConfig(
 systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
 samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.7, seed = 42),
-maxOutputToken = 420,
+maxOutputToken = 512,
 thinkingConfig = ThinkingConfig(enableThinking = false)
 )
 )
@@ -136,8 +150,14 @@ val response = conversation.sendMessage(prompt)
 val text = response.contents.contents
 .filterIsInstance<Content.Text>()
 .joinToString("") { it.text}
-parseDialogue(text)
+val parsed = parseDialogue(text)
+if (parsed == null) {
+lastError = "出力形式不一致（${text.length}文字）: " +
+text.replace("\n", " ").take(80)
+}
+parsed
 } catch (e: Exception) {
+lastError = "生成失敗: ${e.javaClass.simpleName}: ${e.message}"
 null
 } finally {
 try {
@@ -161,7 +181,9 @@ $bodyText
 - 各行は「ダイチ：」または「アカリ：」で始め、1行に1文だけ書くこと
 - 合計6〜8行にすること
 - 最初の行はダイチがタイトルを紹介すること
-- 本文の要点を2〜3文で紹介し、アカリが質問や感想を挟み、最後はアカリの一言で締めること
+- 本文の具体的な内容（数字や固有名詞を2つ以上）を必ず盛り込むこと。タイトルの言い換えだけで済ませないこと
+- アカリは内容について質問したり驚いたりして、会話の掛け合いにすること
+- 最後はアカリの一言で締めること
 - 本文に書かれていない事実は作らないこと
 - 台本以外の文章（前置き、説明、見出し、箇条書き）は書かないこと
 """.trimIndent()

@@ -11,8 +11,25 @@ object ArticleFetcher {
 
     private const val MIN_BODY_CHARS = 200
 
+    /**
+     * 記事本文を返す。Google News のリンクは配信元URLへ解決してから取得する。
+     * 解決先で取れなければ元のURLでも試す。どちらも取れなければ null。
+     */
     fun fetchBodyText(url: String, maxChars: Int = 1800): String? {
         if (url.isBlank()) return null
+        val candidates = mutableListOf<String>()
+        if (GoogleNewsResolver.isGoogleNewsUrl(url)) {
+            GoogleNewsResolver.resolve(url)?.let { candidates.add(it) }
+        }
+        candidates.add(url)
+        for (candidate in candidates.distinct()) {
+            val text = fetchFromUrl(candidate, maxChars)
+            if (text != null) return text
+        }
+        return null
+    }
+
+    private fun fetchFromUrl(url: String, maxChars: Int): String? {
         return try {
             val doc = Jsoup.connect(url)
                 .userAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")

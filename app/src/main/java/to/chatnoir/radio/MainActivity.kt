@@ -142,7 +142,14 @@ class MainActivity : AppCompatActivity() {
                         if (segments != null) {
                             llmCount++
                             appendLog("AI台本: 『${item.title}』")
+                        } else {
+                            appendLog(
+                                "AI台本生成できず: 『${item.title.take(24)}』 " +
+                                    (summarizer.lastError ?: "")
+                            )
                         }
+                    } else {
+                        appendLog("本文取得できず: 『${item.title.take(24)}』")
                     }
                     statusText.text = "再生中"
                 }
