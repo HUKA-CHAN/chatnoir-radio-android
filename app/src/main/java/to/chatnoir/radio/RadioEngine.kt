@@ -30,6 +30,7 @@ class RadioEngine(
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var neuralTts: NeuralTts? = null
     private var voiceMale: Voice? = null
     private var voiceFemale: Voice? = null
 
@@ -97,10 +98,16 @@ class RadioEngine(
         }
     }
 
+    /** ニューラル音声合成（Supertonic）を設定する。準備できていれば端末TTSより優先する。 */
+    fun setNeuralTts(neural: NeuralTts) {
+        neuralTts = neural
+    }
+
     /** 番組を開始する。セグメントは enqueue() で順次追加する。 */
     fun begin() {
         val engine = tts
-        if (engine == null || !ttsReady) {
+        val neural = neuralTts?.takeIf { it.isReady }
+        if ((engine == null || !ttsReady) && neural == null) {
             onStatus("音声合成の準備ができていません")
             return
         }
@@ -129,7 +136,12 @@ class RadioEngine(
                 val seg = segmentAt(index) ?: break
                 val file = fileAt(index) ?: break
                 if (!(file.exists() && file.length() > 1024)) {
-                    synthesize(engine, seg, file, "seg$index")
+                    val neuralOk = neural != null &&
+                        neural.synthesize(seg.text, seg.speaker, file) &&
+                        file.exists() && file.length() > 1024
+                    if (!neuralOk && engine != null && ttsReady) {
+                        synthesize(engine, seg, file, "seg$index")
+                    }
                 }
                 readyCount.value = index + 1
                 index++
@@ -166,7 +178,8 @@ class RadioEngine(
         synchronized(queueLock) {
             for (seg in newSegments) {
                 val index = queue.size
-                val hash = (seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
+                // v2: 音声エンジンが端末TTSからSupertonicに変わったため、旧キャッシュと混ざらないよう版を入れる
+                val hash = ("v2:" + seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
                 queue += seg
                 queueFiles += File(segDir, "seg_${index}_$hash.wav")
             }
@@ -278,5 +291,7 @@ class RadioEngine(
         tts?.shutdown()
         tts = null
         ttsReady = false
+        neuralTts?.release()
+        neuralTts = null
     }
 }
