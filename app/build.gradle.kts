@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,6 +15,10 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+        ndk {
+            // 対応端末は arm64 のみ（ネイティブライブラリの容量削減）
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -52,4 +58,25 @@ dependencies {
     // ローカルLLM (LiteRT-LM) と記事本文の抽出 (jsoup)
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
     implementation("org.jsoup:jsoup:1.18.1")
+    // ローカル音声合成 (sherpa-onnx)。AARは大きくリポジトリに入れないためビルド時に取得する
+    implementation(files("libs/sherpa-onnx-2.0.3.aar"))
+    // 音声モデルの tar.bz2 展開用
+    implementation("org.apache.commons:commons-compress:1.27.1")
 }
+
+// sherpa-onnx の AAR が無ければ公式リリースから取得する（CIでも同じ経路を通る）
+val sherpaAarFile = file("libs/sherpa-onnx-2.0.3.aar")
+val downloadSherpaAar by tasks.registering {
+    outputs.file(sherpaAarFile)
+    onlyIf { !sherpaAarFile.exists() }
+    doLast {
+        sherpaAarFile.parentFile.mkdirs()
+        val url = URL(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar"
+        )
+        url.openStream().use { input ->
+            sherpaAarFile.outputStream().use { output -> input.copyTo(output) }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadSherpaAar) }
