@@ -21,6 +21,7 @@ class MainActivity : AppCompatActivity() {
 
     private var engine: RadioEngine? = null
     private var llm: LlmSummarizer? = null
+    private var neuralTts: NeuralTts? = null
     private var programJob: Job? = null
     private var programRunning = false
 
@@ -48,6 +49,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         llm = LlmSummarizer(this)
+        neuralTts = NeuralTts(this)
 
         statusText.text = "音声合成を準備しています…"
         val radio = RadioEngine(
@@ -66,12 +68,12 @@ class MainActivity : AppCompatActivity() {
         engine = radio
         radio.initTts { ok ->
             runOnUiThread {
-                if (ok) {
-                    // 起動したら自動で番組を始める（このアプリのコンセプト）
-                    startProgram()
-                } else {
-                    statusText.text = "音声合成（TTS）が使えません。Google TTS等の日本語対応エンジンが必要です。"
+                if (!ok) {
+                    // 端末TTSが使えなくてもAI音声で放送できる場合があるので、そのまま始める
+                    appendLog("端末TTSは使えません（AI音声を試します）")
                 }
+                // 起動したら自動で番組を始める（このアプリのコンセプト）
+                startProgram()
             }
         }
     }
@@ -79,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private fun startProgram() {
         val radio = engine ?: return
         val summarizer = llm ?: return
+        val neural = neuralTts ?: return
         if (programRunning) return
         programRunning = true
         toggleButton.text = "停止する"
@@ -96,6 +99,28 @@ class MainActivity : AppCompatActivity() {
                 if (!modelReady) {
                     appendLog("AIモデルのダウンロードに失敗したため、見出し紹介モードで放送します")
                 }
+            }
+
+            // AI音声モデル（約129MB）も初回だけダウンロードする
+            var neuralReady = neural.isModelReady()
+            if (!neuralReady) {
+                statusText.text = "AI音声モデルをダウンロードしています（初回のみ・約129MB）…"
+                neuralReady = neural.downloadModel { percent ->
+                    statusText.text = "AI音声モデルを準備しています… $percent%"
+                }
+                if (!neuralReady) {
+                    appendLog("AI音声モデルの準備に失敗したため、端末TTSで放送します")
+                }
+            }
+            if (neuralReady) {
+                statusText.text = "AI音声を準備しています…"
+                neuralReady = neural.initialize()
+            }
+            if (neuralReady) {
+                radio.setNeuralTts(neural)
+                appendLog("音声: AI音声（Supertonic）")
+            } else {
+                appendLog("音声: 端末TTS" + (neural.lastError?.let { "（$it）" } ?: ""))
             }
 
             // オープニングは先に流し、裏でニュース取得とLLM初期化を進める
@@ -126,6 +151,7 @@ class MainActivity : AppCompatActivity() {
             var currentTheme: String? = null
             var reactionIndex = 0
             var llmCount = 0
+            var prevTitle: String? = null
             for (item in items) {
                 if (item.theme != currentTheme) {
                     currentTheme = item.theme
@@ -138,7 +164,7 @@ class MainActivity : AppCompatActivity() {
                         ArticleFetcher.fetchBodyText(item.link)
                     }
                     if (body != null) {
-                        segments = summarizer.generateDialogue(item, body)
+                        segments = summarizer.generateDialogue(item, body, prevTitle)
                         if (segments != null) {
                             llmCount++
                             appendLog("AI台本: 『${item.title}』")
@@ -155,6 +181,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 radio.enqueue(segments ?: ScriptBuilder.forItem(item, reactionIndex))
                 reactionIndex++
+                prevTitle = item.title
             }
             radio.enqueue(ScriptBuilder.closing())
             radio.finish()
