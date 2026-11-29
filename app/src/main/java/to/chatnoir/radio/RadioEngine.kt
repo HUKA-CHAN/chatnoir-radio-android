@@ -178,8 +178,9 @@ class RadioEngine(
         synchronized(queueLock) {
             for (seg in newSegments) {
                 val index = queue.size
-                // v2: 音声エンジンが端末TTSからSupertonicに変わったため、旧キャッシュと混ざらないよう版を入れる
-                val hash = ("v2:" + seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
+                // 音声エンジンごとにキャッシュを分ける（AI音声と端末TTSで声が混ざらないように）
+                val engineTag = if (neuralTts?.isReady == true) "v2n:" else "v2t:"
+                val hash = (engineTag + seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
                 queue += seg
                 queueFiles += File(segDir, "seg_${index}_$hash.wav")
             }
