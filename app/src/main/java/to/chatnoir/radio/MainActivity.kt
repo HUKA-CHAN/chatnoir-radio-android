@@ -1,8 +1,10 @@
 package to.chatnoir.radio
 
+import android.content.Context
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -18,6 +20,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nowPlayingText: TextView
     private lateinit var logText: TextView
     private lateinit var toggleButton: Button
+    private lateinit var voiceSwitch: Switch
 
     private var engine: RadioEngine? = null
     private var llm: LlmSummarizer? = null
@@ -28,7 +31,15 @@ class MainActivity : AppCompatActivity() {
     companion object {
         /** LLMで台本を作る記事数の上限（生成時間とのバランス）。残りはテンプレートで紹介する。 */
         private const val MAX_LLM_ITEMS = 8
+
+        private const val PREFS_NAME = "radio_prefs"
+        private const val KEY_USE_NEURAL_VOICE = "use_neural_voice"
     }
+
+    /** AI音声を使うかどうか（オフなら軽い端末TTS）。初期値はオン。 */
+    private fun useNeuralVoice(): Boolean =
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_USE_NEURAL_VOICE, true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +56,18 @@ class MainActivity : AppCompatActivity() {
                 stopProgram()
             } else {
                 startProgram()
+            }
+        }
+
+        voiceSwitch = findViewById(R.id.voiceSwitch)
+        voiceSwitch.isChecked = useNeuralVoice()
+        voiceSwitch.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_USE_NEURAL_VOICE, checked)
+                .apply()
+            if (programRunning) {
+                appendLog("音声の設定は次回の再生から反映されます")
             }
         }
 
@@ -101,24 +124,30 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // AI音声モデル（約129MB）も初回だけダウンロードする
-            var neuralReady = neural.isModelReady()
-            if (!neuralReady) {
-                statusText.text = "AI音声モデルをダウンロードしています（初回のみ・約129MB）…"
-                neuralReady = neural.downloadModel { percent ->
-                    statusText.text = "AI音声モデルを準備しています… $percent%"
-                }
+            // AI音声モデル（約129MB）も初回だけダウンロードする。
+            // 端末TTSが選ばれているときは、重いAI音声の準備を丸ごと省く
+            var neuralReady = false
+            if (useNeuralVoice()) {
+                neuralReady = neural.isModelReady()
                 if (!neuralReady) {
-                    appendLog("AI音声モデルの準備に失敗したため、端末TTSで放送します")
+                    statusText.text = "AI音声モデルをダウンロードしています（初回のみ・約129MB）…"
+                    neuralReady = neural.downloadModel { percent ->
+                        statusText.text = "AI音声モデルを準備しています… $percent%"
+                    }
+                    if (!neuralReady) {
+                        appendLog("AI音声モデルの準備に失敗したため、端末TTSで放送します")
+                    }
                 }
-            }
-            if (neuralReady) {
-                statusText.text = "AI音声を準備しています…"
-                neuralReady = neural.initialize()
+                if (neuralReady) {
+                    statusText.text = "AI音声を準備しています…"
+                    neuralReady = neural.initialize()
+                }
             }
             if (neuralReady) {
                 radio.setNeuralTts(neural)
                 appendLog("音声: AI音声（Supertonic）")
+            } else if (!useNeuralVoice()) {
+                appendLog("音声: 端末TTS（軽量モード）")
             } else {
                 appendLog("音声: 端末TTS" + (neural.lastError?.let { "（$it）" } ?: ""))
             }
