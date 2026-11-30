@@ -253,8 +253,8 @@ $prevBlock
   2行目 アカリ：内容についての具体的な質問を1つ（数字・理由・違いなど、本文から答えられること）
   3行目 ダイチ：2行目の質問への直接の答え。本文の事実で答える
   4行目 アカリ：3行目の答えを受けた感想か、自分の言葉での言い換え
-  5行目 ダイチ：まだ触れていない、もう1つの事実の補足
-  6行目 アカリ：締めの一言
+  5行目 ダイチ：まだ触れていない、もう1つの事実の補足（別の事実が本文にない場合は、5・6行目を作らず4行で終えること。無理に言い換えて埋めないこと）
+  6行目 アカリ：締めの一言（5行目を作った場合のみ）
 - 話者は必ず交互にすること。同じ話者が2行続くのは禁止
 - アカリの質問にダイチが答えていない台本は禁止。質問と無関係な話題を始めないこと
 - 同じ内容を言い換えて繰り返さないこと。同じ相槌や感想の言い回しを2回以上使わないこと
@@ -269,24 +269,18 @@ $prevBlock
 /** モデル出力を台本セグメントに変換する。形式が崩れていたら null。 */
 private fun parseDialogue(raw: String): List<Segment>? {
 val withoutThink = raw.replace("<think>[\\s\\S]*?</think>".toRegex(), "")
+// モデルは話者名を **ダイチ** のように太字で出すことがあるので、強調記号を先に除く。
+// また改行なしで話者が切り替わる出力にも耐えるよう、行単位ではなく
+// 話者マーカーの位置で本文を分割する。
+val flat = withoutThink.replace("*", "")
+val marker = Regex("(ダイチ|アカリ)\\s*[：:]")
+val matches = marker.findAll(flat).toList()
 val parsed = mutableListOf<Segment>()
-for (line in withoutThink.lines()) {
-var text = line.trim().trimStart('-', '・', ' ', '　')
-if (text.startsWith("**")) text = text.removePrefix("**")
-val speaker: Int
-val body: String
-when {
-text.startsWith("ダイチ：") || text.startsWith("ダイチ:") -> {
-speaker = ScriptBuilder.HOST_M
-body = text.substringAfter("：", "").ifEmpty { text.substringAfter(":")}
-}
-text.startsWith("アカリ：") || text.startsWith("アカリ:") -> {
-speaker = ScriptBuilder.HOST_F
-body = text.substringAfter("：", "").ifEmpty { text.substringAfter(":")}
-}
-else -> continue
-}
-val cleaned = body.trim().trim('*').trim()
+for ((index, match) in matches.withIndex()) {
+val speaker = if (match.groupValues[1] == "ダイチ") ScriptBuilder.HOST_M else ScriptBuilder.HOST_F
+val bodyStart = match.range.last + 1
+val bodyEnd = matches.getOrNull(index + 1)?.range?.first ?: flat.length
+val cleaned = flat.substring(bodyStart, bodyEnd).trim().trimStart('-', '・', ' ', '　').trim()
 if (cleaned.length >= 4) {
 parsed += Segment(speaker, cleaned.take(200))
 }
@@ -319,18 +313,43 @@ private fun isQuestion(text: String): Boolean =
 text.contains('？') || text.contains('?') ||
 text.contains("ですか") || text.contains("ますか") || text.contains("でしょうか")
 
-/** 句読点と空白を除いた文字バイグラムの重なりで、2文がほぼ同じ内容か判定する。 */
+/** 句読点と空白を除いて正規化する（重複判定用）。 */
+private fun normalizeForCompare(s: String): String =
+s.filter { !it.isWhitespace() && it !in "、。！？・「」『』（）【】…ー~〜" }
+
+/**
+ * 2文がほぼ同じ内容か判定する。言い換えの繰り返しは言い回しが変わるため、
+ * バイグラムの重なりに加えて、8文字以上の共通部分文字列がある場合も重複とみなす。
+ */
 private fun isNearDuplicate(a: String, b: String): Boolean {
-fun bigrams(s: String): Set<String> {
-val normalized = s.filter { !it.isWhitespace() && it !in "、。！？・「」『』（）【】…ー~〜" }
-if (normalized.length < 2) return emptySet()
-return (0 until normalized.length - 1).map { normalized.substring(it, it + 2) }.toSet()
-}
-val setA = bigrams(a)
-val setB = bigrams(b)
-if (setA.isEmpty() || setB.isEmpty()) return a == b
+val na = normalizeForCompare(a)
+val nb = normalizeForCompare(b)
+if (na.length < 2 || nb.length < 2) return a == b
+fun bigrams(s: String): Set<String> =
+(0 until s.length - 1).map { s.substring(it, it + 2) }.toSet()
+val setA = bigrams(na)
+val setB = bigrams(nb)
 val overlap = setA.intersect(setB).size
-return overlap.toDouble() / minOf(setA.size, setB.size) >= 0.65
+if (overlap.toDouble() / minOf(setA.size, setB.size) >= 0.65) return true
+return longestCommonSubstringLength(na, nb) >= 8
+}
+
+/** 2文字列の最長共通部分文字列の長さ（台本の行同士の比較用に単純なDPで十分）。 */
+private fun longestCommonSubstringLength(a: String, b: String): Int {
+if (a.isEmpty() || b.isEmpty()) return 0
+var prev = IntArray(b.length + 1)
+var best = 0
+for (i in 1..a.length) {
+val cur = IntArray(b.length + 1)
+for (j in 1..b.length) {
+if (a[i - 1] == b[j - 1]) {
+cur[j] = prev[j - 1] + 1
+if (cur[j] > best) best = cur[j]
+}
+}
+prev = cur
+}
+return best
 }
 
 fun close() {
