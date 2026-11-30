@@ -30,7 +30,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         /** LLMで台本を作る記事数の上限（生成時間とのバランス）。残りはテンプレートで紹介する。 */
-        private const val MAX_LLM_ITEMS = 8
+        private const val MAX_LLM_ITEMS = 6
 
         private const val PREFS_NAME = "radio_prefs"
         private const val KEY_USE_NEURAL_VOICE = "use_neural_voice"

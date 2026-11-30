@@ -36,7 +36,7 @@ private const val MODEL_URL =
 "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"
 private const val MODEL_FILE_NAME = "qwen3-1.7b.litertlm"
 private const val MODEL_MIN_BYTES = 900_000_000L
-private const val MAX_DIALOGUE_LINES = 10
+private const val MAX_DIALOGUE_LINES = 8
 
 private val SYSTEM_INSTRUCTION = """
 あなたはラジオ番組の台本作家です。ニュース記事を、パーソナリティ2人の掛け合いで紹介する台本を書きます。
@@ -49,9 +49,7 @@ private val SYSTEM_INSTRUCTION = """
 ダイチ：一番大きいのは速さで、最高速度が320キロに上がるんです。盛岡まであと10分短くなる計算ですね。
 アカリ：10分は大きいですね。通勤の人も助かります。
 ダイチ：あと、車内が静かになるのも売りだそうです。揺れを抑える装置が新しくなったとか。
-アカリ：静かだと寝過ごしそうで怖いですけどね。
-ダイチ：はは、それは困りますね。料金は据え置きだそうですよ。
-アカリ：速くなって静かになって、値段そのままなら文句なしですね。
+アカリ：静かだと寝過ごしそうで怖いですけど、速くて静かで値段そのままなら文句なしですね。
 """.trimIndent()
 
 private val KEYPOINTS_INSTRUCTION = """
@@ -146,9 +144,12 @@ bodyText: String,
 prevTitle: String? = null
 ): List<Segment>? = withContext(Dispatchers.Default) {
 if (engine == null) return@withContext null
-val keyPoints = extractKeyPoints(item, bodyText)
+// シードを記事ごとに変える。固定シードだと生成の言い回しが毎回同じ型に収束し、
+// 記事が変わっても同じフレーズの繰り返しに聞こえるため。
+val seed = (item.title.hashCode() and Int.MAX_VALUE) % 100000
+val keyPoints = extractKeyPoints(item, bodyText, seed)
 val prompt = buildDialoguePrompt(item, bodyText, keyPoints, prevTitle)
-val text = runGeneration(SYSTEM_INSTRUCTION, prompt, temperature = 0.7, maxOutputToken = 640)
+val text = runGeneration(SYSTEM_INSTRUCTION, prompt, temperature = 0.7, maxOutputToken = 460, seed = seed + 1)
 ?: return@withContext null
 val parsed = parseDialogue(text)
 if (parsed == null) {
@@ -163,7 +164,8 @@ private fun runGeneration(
 systemInstruction: String,
 prompt: String,
 temperature: Double,
-maxOutputToken: Int
+maxOutputToken: Int,
+seed: Int
 ): String? {
 val eng = engine ?: return null
 var conversation: com.google.ai.edge.litertlm.Conversation? = null
@@ -171,7 +173,7 @@ return try {
 conversation = eng.createConversation(
 ConversationConfig(
 systemInstruction = Contents.of(systemInstruction),
-samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature, seed = 42),
+samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature, seed = seed),
 maxOutputToken = maxOutputToken,
 thinkingConfig = ThinkingConfig(enableThinking = false)
 )
@@ -193,13 +195,14 @@ conversation?.close()
 }
 
 /** 記事の要点を事実だけ3つまで抜き出す。失敗したら null（台本生成は本文だけで行う）。 */
-private fun extractKeyPoints(item: NewsItem, bodyText: String): List<String>? {
+private fun extractKeyPoints(item: NewsItem, bodyText: String, seed: Int): List<String>? {
+// 要点抽出は冒頭だけ読めば足りることが多く、生成時間短縮のため入力を絞る
 val prompt = """
 次のニュース記事の要点を、事実だけ3つ、箇条書きで抜き出してください。
 
 タイトル: ${item.title}
 
-$bodyText
+${bodyText.take(800)}
 
 条件:
 - 各行は「・」で始め、1行に1つの事実だけを書くこと
@@ -208,7 +211,7 @@ $bodyText
 - 記事に書かれていないことは書かないこと
 - 箇条書き以外の文章は書かないこと
 """.trimIndent()
-val text = runGeneration(KEYPOINTS_INSTRUCTION, prompt, temperature = 0.3, maxOutputToken = 200)
+val text = runGeneration(KEYPOINTS_INSTRUCTION, prompt, temperature = 0.3, maxOutputToken = 120, seed = seed)
 ?: return null
 val points = text.lines()
 .map { it.trim().trimStart('・', '-', ' ', '　').trim() }
@@ -229,7 +232,8 @@ val pointsBlock = if (keyPoints != null) {
 } else {
 ""
 }
-val bodyForPrompt = if (keyPoints != null) bodyText.take(1200) else bodyText
+// 要点が取れているときは本文は裏付け用なので短くし、生成時間を稼ぐ
+val bodyForPrompt = if (keyPoints != null) bodyText.take(700) else bodyText.take(1200)
 val prevBlock = if (!prevTitle.isNullOrEmpty()) {
 "\n（前の話題は「$prevTitle」。関連がある場合だけ、冒頭で軽く触れてよい。無関係なら触れないこと）\n"
 } else {
@@ -244,13 +248,18 @@ $pointsBlock
 $bodyForPrompt
 $prevBlock
 条件:
-- 各行は「ダイチ：」または「アカリ：」で始め、1行に1〜2文まで書いてよい
-- 合計8〜10行にすること
-- 最初の行はダイチがタイトルを紹介すること
+- 次の6行構成を厳密に守ること（会話のキャッチボールが目的。順番と役割を変えないこと）:
+  1行目 ダイチ：ニュースの紹介。何が起きたかを具体的に言う
+  2行目 アカリ：内容についての具体的な質問を1つ（数字・理由・違いなど、本文から答えられること）
+  3行目 ダイチ：2行目の質問への直接の答え。本文の事実で答える
+  4行目 アカリ：3行目の答えを受けた感想か、自分の言葉での言い換え
+  5行目 ダイチ：まだ触れていない、もう1つの事実の補足
+  6行目 アカリ：締めの一言
+- 話者は必ず交互にすること。同じ話者が2行続くのは禁止
+- アカリの質問にダイチが答えていない台本は禁止。質問と無関係な話題を始めないこと
+- 同じ内容を言い換えて繰り返さないこと。同じ相槌や感想の言い回しを2回以上使わないこと
 - 要点と本文の具体的な内容（数字や固有名詞を2つ以上）を、会話の中で自然に触れること。タイトルの言い換えだけで済ませないこと
-- アカリは相槌・質問・感想・言い換えで反応し、ダイチはそれに応えること。本当の会話のようにすること
 - 「〜だそうです」「〜とのことです」のような伝聞調を繰り返さないこと
-- 最後はアカリの一言で締めること
 - 本文と要点に書かれていない事実は絶対に作らないこと。特に、勝敗・所属・数字を推測で書かないこと
 - 日本語だけで書くこと。外国語の単語を混ぜないこと
 - 台本以外の文章（前置き、説明、見出し、箇条書き）は書かないこと
@@ -260,7 +269,7 @@ $prevBlock
 /** モデル出力を台本セグメントに変換する。形式が崩れていたら null。 */
 private fun parseDialogue(raw: String): List<Segment>? {
 val withoutThink = raw.replace("<think>[\\s\\S]*?</think>".toRegex(), "")
-val segments = mutableListOf<Segment>()
+val parsed = mutableListOf<Segment>()
 for (line in withoutThink.lines()) {
 var text = line.trim().trimStart('-', '・', ' ', '　')
 if (text.startsWith("**")) text = text.removePrefix("**")
@@ -279,13 +288,49 @@ else -> continue
 }
 val cleaned = body.trim().trim('*').trim()
 if (cleaned.length >= 4) {
-segments += Segment(speaker, cleaned.take(200))
+parsed += Segment(speaker, cleaned.take(200))
 }
+if (parsed.size >= MAX_DIALOGUE_LINES + 2) break
+}
+// 会話として成立させるための整形:
+// - 既出の行と内容がほぼ同じ行は落とす（言い換えの繰り返し対策）
+// - 同じ話者が続いたら後ろの行を落とし、話者の交互を強制する（キャッチボール対策）
+val segments = mutableListOf<Segment>()
+for (seg in parsed) {
+if (segments.any { isNearDuplicate(it.text, seg.text) }) continue
+if (segments.lastOrNull()?.speaker == seg.speaker) continue
+segments += seg
 if (segments.size >= MAX_DIALOGUE_LINES) break
+}
+// 締めはアカリの行にしたいので、最後がダイチなら落とす
+while (segments.size > 4 && segments.last().speaker == ScriptBuilder.HOST_M) {
+segments.removeAt(segments.lastIndex)
+}
+// 質問→回答の組が1つもない台本は会話になっていないのでフォールバックさせる
+val hasQuestionAnswer = segments.zipWithNext().any { (a, b) ->
+a.speaker == ScriptBuilder.HOST_F && b.speaker == ScriptBuilder.HOST_M && isQuestion(a.text)
 }
 // 最低4行・合計80文字ないと台本として成立しないのでフォールバックさせる
 val totalChars = segments.sumOf { it.text.length}
-return if (segments.size >= 4 && totalChars >= 80) segments else null
+return if (segments.size >= 4 && totalChars >= 80 && hasQuestionAnswer) segments else null
+}
+
+private fun isQuestion(text: String): Boolean =
+text.contains('？') || text.contains('?') ||
+text.contains("ですか") || text.contains("ますか") || text.contains("でしょうか")
+
+/** 句読点と空白を除いた文字バイグラムの重なりで、2文がほぼ同じ内容か判定する。 */
+private fun isNearDuplicate(a: String, b: String): Boolean {
+fun bigrams(s: String): Set<String> {
+val normalized = s.filter { !it.isWhitespace() && it !in "、。！？・「」『』（）【】…ー~〜" }
+if (normalized.length < 2) return emptySet()
+return (0 until normalized.length - 1).map { normalized.substring(it, it + 2) }.toSet()
+}
+val setA = bigrams(a)
+val setB = bigrams(b)
+if (setA.isEmpty() || setB.isEmpty()) return a == b
+val overlap = setA.intersect(setB).size
+return overlap.toDouble() / minOf(setA.size, setB.size) >= 0.65
 }
 
 fun close() {
