@@ -24,7 +24,7 @@ class MainActivity : AppCompatActivity() {
 
     private var engine: RadioEngine? = null
     private var llm: LlmSummarizer? = null
-    private var neuralTts: NeuralTts? = null
+    private var edgeTts: EdgeTts? = null
     private var programJob: Job? = null
     private var programRunning = false
 
@@ -72,7 +72,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         llm = LlmSummarizer(this)
-        neuralTts = NeuralTts(this)
+        edgeTts = EdgeTts()
 
         statusText.text = "音声合成を準備しています…"
         val radio = RadioEngine(
@@ -86,6 +86,9 @@ class MainActivity : AppCompatActivity() {
                     nowPlayingText.text = "▶ ${index + 1} [$who] ${seg.text}"
                     appendLog("[$who] ${seg.text}")
                 }
+            },
+            onLog = { msg ->
+                runOnUiThread { appendLog(msg) }
             }
         )
         engine = radio
@@ -104,7 +107,7 @@ class MainActivity : AppCompatActivity() {
     private fun startProgram() {
         val radio = engine ?: return
         val summarizer = llm ?: return
-        val neural = neuralTts ?: return
+        val edge = edgeTts ?: return
         if (programRunning) return
         programRunning = true
         toggleButton.text = "停止する"
@@ -124,32 +127,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // AI音声モデル（約129MB）も初回だけダウンロードする。
-            // 端末TTSが選ばれているときは、重いAI音声の準備を丸ごと省く
-            var neuralReady = false
+            // AI音声（edge-tts）はネットワーク合成なのでモデルの準備は不要。
+            // 失敗したセグメントは RadioEngine 側で端末TTSにフォールバックする
             if (useNeuralVoice()) {
-                neuralReady = neural.isModelReady()
-                if (!neuralReady) {
-                    statusText.text = "AI音声モデルをダウンロードしています（初回のみ・約129MB）…"
-                    neuralReady = neural.downloadModel { percent ->
-                        statusText.text = "AI音声モデルを準備しています… $percent%"
-                    }
-                    if (!neuralReady) {
-                        appendLog("AI音声モデルの準備に失敗したため、端末TTSで放送します")
-                    }
-                }
-                if (neuralReady) {
-                    statusText.text = "AI音声を準備しています…"
-                    neuralReady = neural.initialize()
-                }
-            }
-            if (neuralReady) {
-                radio.setNeuralTts(neural)
-                appendLog("音声: AI音声（Supertonic）")
-            } else if (!useNeuralVoice()) {
-                appendLog("音声: 端末TTS（軽量モード）")
+                radio.setEdgeTts(edge)
+                appendLog("音声: AI音声（edge-tts Nanami／Keita）")
             } else {
-                appendLog("音声: 端末TTS" + (neural.lastError?.let { "（$it）" } ?: ""))
+                appendLog("音声: 端末TTS（軽量モード）")
             }
 
             // オープニングは先に流し、裏でニュース取得とLLM初期化を進める

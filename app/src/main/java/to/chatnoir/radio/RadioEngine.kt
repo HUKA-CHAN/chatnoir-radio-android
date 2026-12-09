@@ -25,12 +25,13 @@ import kotlin.coroutines.resume
 class RadioEngine(
     context: Context,
     private val onStatus: (String) -> Unit,
-    private val onPlaySegment: (index: Int, segment: Segment, total: Int) -> Unit
+    private val onPlaySegment: (index: Int, segment: Segment, total: Int) -> Unit,
+    private val onLog: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var neuralTts: NeuralTts? = null
+    private var edgeTts: EdgeTts? = null
     private var voiceMale: Voice? = null
     private var voiceFemale: Voice? = null
 
@@ -98,16 +99,16 @@ class RadioEngine(
         }
     }
 
-    /** ニューラル音声合成（Supertonic）を設定する。準備できていれば端末TTSより優先する。 */
-    fun setNeuralTts(neural: NeuralTts) {
-        neuralTts = neural
+    /** AI音声合成（edge-tts）を設定する。準備できていれば端末TTSより優先する。 */
+    fun setEdgeTts(edge: EdgeTts) {
+        edgeTts = edge
     }
 
     /** 番組を開始する。セグメントは enqueue() で順次追加する。 */
     fun begin() {
         val engine = tts
-        val neural = neuralTts?.takeIf { it.isReady }
-        if ((engine == null || !ttsReady) && neural == null) {
+        val edge = edgeTts?.takeIf { it.isReady }
+        if ((engine == null || !ttsReady) && edge == null) {
             onStatus("音声合成の準備ができていません")
             return
         }
@@ -128,6 +129,7 @@ class RadioEngine(
         // 合成ループ: キューに届いたセグメントから順に音声ファイルを作る
         newScope.launch {
             var index = 0
+            var edgeOkReported = false
             while (true) {
                 while (available.value <= index && !productionFinished.value) {
                     delay(100)
@@ -136,10 +138,21 @@ class RadioEngine(
                 val seg = segmentAt(index) ?: break
                 val file = fileAt(index) ?: break
                 if (!(file.exists() && file.length() > 1024)) {
-                    val neuralOk = neural != null &&
-                        neural.synthesize(seg.text, seg.speaker, file) &&
+                    val who = if (seg.speaker == ScriptBuilder.HOST_F) "アカリ" else "ダイチ"
+                    val edgeOk = edge != null &&
+                        edge.synthesize(seg.text, seg.speaker, file) &&
                         file.exists() && file.length() > 1024
-                    if (!neuralOk && engine != null && ttsReady) {
+                    if (edge != null) {
+                        if (edgeOk) {
+                            if (!edgeOkReported) {
+                                edgeOkReported = true
+                                onLog("合成OK: AI音声（edge-tts）で合成しています")
+                            }
+                        } else {
+                            onLog("合成失敗[$who]: ${edge.lastError ?: "原因不明"} → 端末TTSで代替")
+                        }
+                    }
+                    if (!edgeOk && engine != null && ttsReady) {
                         synthesize(engine, seg, file, "seg$index")
                     }
                 }
@@ -179,10 +192,13 @@ class RadioEngine(
             for (seg in newSegments) {
                 val index = queue.size
                 // 音声エンジンごとにキャッシュを分ける（AI音声と端末TTSで声が混ざらないように）
-                val engineTag = if (neuralTts?.isReady == true) "v2n:" else "v2t:"
+                // edge-tts は MP3、端末TTS は WAV を書くので拡張子もエンジンに合わせる
+                val useEdge = edgeTts?.isReady == true
+                val engineTag = if (useEdge) "v3f:" else "v2t:"
+                val ext = if (useEdge) "mp3" else "wav"
                 val hash = (engineTag + seg.speaker.toString() + ":" + seg.text).hashCode().toUInt().toString(16)
                 queue += seg
-                queueFiles += File(segDir, "seg_${index}_$hash.wav")
+                queueFiles += File(segDir, "seg_${index}_$hash.$ext")
             }
             available.value = queue.size
         }
@@ -292,7 +308,7 @@ class RadioEngine(
         tts?.shutdown()
         tts = null
         ttsReady = false
-        neuralTts?.release()
-        neuralTts = null
+        edgeTts?.release()
+        edgeTts = null
     }
 }
